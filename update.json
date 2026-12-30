@@ -1,0 +1,38 @@
+{
+  "name": "tigr_openai_client",
+  "description": "Unofficial, OpenAI-API-compatible HTTP chat client for Tigr: builds chat/completions requests, streams Server-Sent Events, parses tool calls.",
+  "summary": "Sends chat/completions requests to any OpenAI-API-compatible server over plain HTTP, streaming replies via SSE and parsing tool calls.",
+  "domain": "http-web",
+  "use_when": "Talk to an OpenAI-compatible chat/completions endpoint (http:// or https://) from a Tigr app or agent.",
+  "keywords": [
+    "openai",
+    "chat completions",
+    "llm client",
+    "sse",
+    "streaming",
+    "tool calls",
+    "http client"
+  ],
+  "latest": "v0.1.0",
+  "versions": {
+    "v0.1.0": {
+      "url": "",
+      "sha256": "",
+      "date": "2026-12-31",
+      "dependencies": {
+        "tigr_http": "v0.4.23",
+        "tigr_sse": "v0.1.1",
+        "tigr_json": "v0.4.5",
+        "tigr_tls": "v0.3.0",
+        "tigr_net": "v0.3.15",
+        "tigr_win32": "v0.2.2"
+      }
+    }
+  },
+  "imports": [
+    "openai_client"
+  ],
+  "verified_targets": [
+    "windows-x64"
+  ]
+}

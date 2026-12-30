@@ -1,0 +1,34 @@
+"""Live test against a real OpenAI-compatible endpoint. Sends one "Hello!"
+message and prints the reply. Never prints the API key.
+
+Credentials here are a disposable test key for this task only; do not reuse
+this file's constants as a template for real secrets management."""
+
+from openai_client import ChatSettings, ChatClient, Message
+
+
+def noop(text: str) -> None:
+    pass
+
+
+def main() -> None:
+    settings: ChatSettings = ChatSettings()
+    settings.base_url = "https://api.neversayno.dev/v1"
+    settings.api_key = "sk-uuuYXhO7JAAIjJy6grTj7yg40tIeVo22hltBuGP06wQrBSbN"
+    settings.model = "deepseek-v4.1-flash-1017-cyberabl"
+
+    client: ChatClient = ChatClient(settings)
+    result = client.send([Message("user", "Hello!", "", [])], [], noop)
+
+    if result.error != "":
+        print("FAIL live_api_call: " + result.error)
+        assert False, "live_api_call failed: " + result.error
+    elif result.content != "":
+        print("PASS live_api_call")
+        print("content: " + result.content)
+    else:
+        print("FAIL live_api_call: empty content and no error")
+        assert False, "live_api_call: empty content and no error"
+
+
+main()

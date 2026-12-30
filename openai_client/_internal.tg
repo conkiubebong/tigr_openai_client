@@ -1,0 +1,461 @@
+"""Implementation behind ``openai_client``'s public re-exports.
+
+Builds an OpenAI-compatible ``chat/completions`` request body, sends it over
+``tigr_http``'s plain-TCP client, and parses the response -- streamed via
+Server-Sent Events (``tigr_sse``) or, for ``parse_chat_response``, a single
+JSON object (``tigr_json``), used by the offline unit test.
+"""
+
+from tigr_http.netclient import ClientConfig, ClientStream, http_open
+from tigr_http.client import split_url, Target, ClientSession
+from tigr_http.message import Request, Response
+from tigr_http._bytes import utf8, append_bytes
+from sse import SseParser, SseEvent
+from tigr_json_value import SjVal, sj_parse, sj_get, sj_has, sj_is_null, sj_struct, sj_map, sj_arr, sj_push, sj_set, sj_str, sj_bool, sj_dumps, SJ_STR, SJ_ARR, SJ_INT
+from tls import ClientConfig as TlsClientConfig
+from tls_net import tls_dial, TlsConn
+from win32.random import random_bytes
+from win32.clock import unix_millis
+
+_TLS_CHUNK: int = 16384
+
+
+class ToolCall:
+    """One function call requested by the model."""
+
+    id: str
+    name: str
+    arguments_json: str
+
+    def __init__(self, id: str = "", name: str = "", arguments_json: str = "") -> None:
+        self.id = id
+        self.name = name
+        self.arguments_json = arguments_json
+
+
+class ToolSpec:
+    """A tool exposed to the model, in OpenAI function-tool shape."""
+
+    name: str
+    description: str
+    json_schema: str
+
+    def __init__(self, name: str = "", description: str = "", json_schema: str = "{}") -> None:
+        self.name = name
+        self.description = description
+        self.json_schema = json_schema
+
+
+class Message:
+    """One chat turn. ``tool_call_id`` is only used when ``role == "tool"``;
+    ``tool_calls`` is only used when ``role == "assistant"`` and the model
+    called a tool."""
+
+    role: str
+    content: str
+    tool_call_id: str
+    tool_calls: list[ToolCall]
+
+    def __init__(self, role: str = "", content: str = "", tool_call_id: str = "", tool_calls: list[ToolCall] = []) -> None:
+        self.role = role
+        self.content = content
+        self.tool_call_id = tool_call_id
+        self.tool_calls = tool_calls
+
+
+class ChatSettings:
+    """Connection and behavior settings for a ``ChatClient``."""
+
+    base_url: str
+    api_key: str
+    model: str
+    system_prompt: str
+    tools_enabled: bool
+    require_confirm: bool
+    sandbox_dir: str
+
+    def __init__(self) -> None:
+        self.base_url = ""
+        self.api_key = ""
+        self.model = ""
+        self.system_prompt = ""
+        self.tools_enabled = False
+        self.require_confirm = True
+        self.sandbox_dir = "work/tool_runs"
+
+
+class ChatTurnResult:
+    """What ``ChatClient.send`` returns."""
+
+    content: str
+    tool_calls: list[ToolCall]
+    error: str
+
+    def __init__(self) -> None:
+        self.content = ""
+        self.tool_calls = []
+        self.error = ""
+
+
+class _ToolCallAcc:
+    """Accumulates one streamed tool-call delta by its ``index``."""
+
+    index: int
+    id: str
+    name: str
+    arguments: str
+
+    def __init__(self, index: int) -> None:
+        self.index = index
+        self.id = ""
+        self.name = ""
+        self.arguments = ""
+
+
+def _find_acc(accs: list[_ToolCallAcc], index: int) -> int:
+    i: int = 0
+    while i < len(accs):
+        if accs[i].index == index:
+            return i
+        i += 1
+    return -1
+
+
+def _message_to_json(m: Message) -> SjVal:
+    o: SjVal = sj_struct()
+    sj_set(o, "role", sj_str(m.role))
+    sj_set(o, "content", sj_str(m.content))
+    if m.role == "tool":
+        sj_set(o, "tool_call_id", sj_str(m.tool_call_id))
+    if m.role == "assistant" and len(m.tool_calls) > 0:
+        arr: SjVal = sj_arr()
+        for tc in m.tool_calls:
+            tco: SjVal = sj_struct()
+            sj_set(tco, "id", sj_str(tc.id))
+            sj_set(tco, "type", sj_str("function"))
+            fn: SjVal = sj_struct()
+            sj_set(fn, "name", sj_str(tc.name))
+            sj_set(fn, "arguments", sj_str(tc.arguments_json))
+            sj_set(tco, "function", fn)
+            sj_push(arr, tco)
+        sj_set(o, "tool_calls", arr)
+    return o
+
+
+def _tool_spec_to_json(t: ToolSpec) -> SjVal:
+    o: SjVal = sj_struct()
+    sj_set(o, "type", sj_str("function"))
+    fn: SjVal = sj_struct()
+    sj_set(fn, "name", sj_str(t.name))
+    sj_set(fn, "description", sj_str(t.description))
+    schema: SjVal = sj_map()
+    parsed = sj_parse(t.json_schema)
+    if parsed.ok:
+        schema = parsed.val
+    sj_set(fn, "parameters", schema)
+    sj_set(o, "function", fn)
+    return o
+
+
+def build_request_body(settings: ChatSettings, messages: list[Message], tools: list[ToolSpec], stream: bool) -> str:
+    """The JSON body of a ``chat/completions`` request."""
+    root: SjVal = sj_struct()
+    sj_set(root, "model", sj_str(settings.model))
+    msgs: SjVal = sj_arr()
+    if settings.system_prompt != "":
+        sysm: SjVal = sj_struct()
+        sj_set(sysm, "role", sj_str("system"))
+        sj_set(sysm, "content", sj_str(settings.system_prompt))
+        sj_push(msgs, sysm)
+    for m in messages:
+        sj_push(msgs, _message_to_json(m))
+    sj_set(root, "messages", msgs)
+    if settings.tools_enabled and len(tools) > 0:
+        tarr: SjVal = sj_arr()
+        for t in tools:
+            sj_push(tarr, _tool_spec_to_json(t))
+        sj_set(root, "tools", tarr)
+    sj_set(root, "stream", sj_bool(stream))
+    return sj_dumps(root)
+
+
+def parse_chat_response(json_text: str) -> ChatTurnResult:
+    """Parse one full (non-streamed) ``chat/completions`` JSON response into a
+    ``ChatTurnResult``. Used directly by the offline unit test; the live
+    client instead streams through ``_apply_sse_event``."""
+    result: ChatTurnResult = ChatTurnResult()
+    r = sj_parse(json_text)
+    if not r.ok:
+        result.error = "invalid json response"
+        return result
+    if sj_has(r.val, "error"):
+        errv: SjVal = sj_get(r.val, "error")
+        if sj_has(errv, "message"):
+            result.error = sj_get(errv, "message").s
+        else:
+            result.error = "api error"
+        return result
+    choices: SjVal = sj_get(r.val, "choices")
+    if choices.kind != SJ_ARR or len(choices.items) == 0:
+        result.error = "no choices in response"
+        return result
+    msg: SjVal = sj_get(choices.items[0], "message")
+    if sj_has(msg, "content") and not sj_is_null(msg, "content"):
+        c: SjVal = sj_get(msg, "content")
+        if c.kind == SJ_STR:
+            result.content = c.s
+    if sj_has(msg, "tool_calls"):
+        tcs: SjVal = sj_get(msg, "tool_calls")
+        for item in tcs.items:
+            id_v: SjVal = sj_get(item, "id")
+            fn: SjVal = sj_get(item, "function")
+            name_v: SjVal = sj_get(fn, "name")
+            args_v: SjVal = sj_get(fn, "arguments")
+            result.tool_calls.append(ToolCall(id_v.s, name_v.s, args_v.s))
+    return result
+
+
+def _apply_sse_event(data: str, tool_accs: list[_ToolCallAcc]) -> str:
+    """Merge one SSE ``data:`` payload (one streamed chunk) into ``tool_accs``
+    and return the text delta to hand to ``on_delta`` (empty when none)."""
+    if data == "" or data == "[DONE]":
+        return ""
+    r = sj_parse(data)
+    if not r.ok:
+        return ""
+    choices: SjVal = sj_get(r.val, "choices")
+    if choices.kind != SJ_ARR or len(choices.items) == 0:
+        return ""
+    delta: SjVal = sj_get(choices.items[0], "delta")
+    text: str = ""
+    if sj_has(delta, "content") and not sj_is_null(delta, "content"):
+        c: SjVal = sj_get(delta, "content")
+        if c.kind == SJ_STR:
+            text = c.s
+    if sj_has(delta, "tool_calls"):
+        tcs: SjVal = sj_get(delta, "tool_calls")
+        for item in tcs.items:
+            index: int = 0
+            if sj_has(item, "index"):
+                idxv: SjVal = sj_get(item, "index")
+                if idxv.kind == SJ_INT:
+                    index = int(idxv.num)
+            pos: int = _find_acc(tool_accs, index)
+            if pos < 0:
+                tool_accs.append(_ToolCallAcc(index))
+                pos = len(tool_accs) - 1
+            if sj_has(item, "id"):
+                idv: SjVal = sj_get(item, "id")
+                if idv.kind == SJ_STR and idv.s != "":
+                    tool_accs[pos].id = idv.s
+            if sj_has(item, "function"):
+                fn: SjVal = sj_get(item, "function")
+                if sj_has(fn, "name"):
+                    nv: SjVal = sj_get(fn, "name")
+                    if nv.kind == SJ_STR and nv.s != "":
+                        tool_accs[pos].name = nv.s
+                if sj_has(fn, "arguments"):
+                    av: SjVal = sj_get(fn, "arguments")
+                    if av.kind == SJ_STR:
+                        tool_accs[pos].arguments = tool_accs[pos].arguments + av.s
+    return text
+
+
+def _error_result(text: str) -> ChatTurnResult:
+    r: ChatTurnResult = ChatTurnResult()
+    r.error = text
+    return r
+
+
+def _build_chat_request(settings: ChatSettings, target: Target, body: list[int]) -> Request:
+    req: Request = Request("POST", target.path)
+    req.headers.add("Host", target.authority())
+    req.headers.add("User-Agent", "tigr_openai_client")
+    req.headers.add("Content-Type", "application/json")
+    req.headers.add("Authorization", "Bearer " + settings.api_key)
+    req.headers.add("Accept", "text/event-stream")
+    req.headers.add("Connection", "close")
+    req.body = body
+    return req
+
+
+def _finish_stream(status: int, response: Response, parser: SseParser, tool_accs: list[_ToolCallAcc], content_acc: str, on_delta: Callable[[str], None]) -> ChatTurnResult:
+    if status < 200 or status >= 300:
+        return _error_result("http " + str(status) + ": " + response.body_text())
+    tail: list[SseEvent] = parser.finish()
+    for ev in tail:
+        text: str = _apply_sse_event(ev.data, tool_accs)
+        if text != "":
+            content_acc = content_acc + text
+            on_delta(text)
+    result: ChatTurnResult = ChatTurnResult()
+    result.content = content_acc
+    for acc in tool_accs:
+        result.tool_calls.append(ToolCall(acc.id, acc.name, acc.arguments))
+    return result
+
+
+def _send_http(target: Target, req: Request, body: list[int], cfg: ClientConfig, on_delta: Callable[[str], None]) -> ChatTurnResult:
+    """Send ``req`` over plain TCP via ``tigr_http``'s streaming client."""
+    stream: ClientStream = http_open(target.host + ":" + str(target.port), cfg.timeout_ms, cfg)
+    if not stream.ok:
+        return _error_result(stream.err)
+
+    if not stream.send_head(req, len(body)) or not stream.send_data(body) or not stream.end_request():
+        err: str = stream.err
+        stream.close()
+        return _error_result(err)
+
+    if not stream.read_head():
+        err2: str = stream.err
+        stream.close()
+        return _error_result(err2)
+
+    status: int = stream.response.status
+    parser: SseParser = SseParser()
+    content_acc: str = ""
+    tool_accs: list[_ToolCallAcc] = []
+    body_acc: list[int] = []
+    while stream.ok and not stream.done:
+        piece: list[int] = stream.read_data()
+        if len(piece) == 0:
+            continue
+        if status < 200 or status >= 300:
+            append_bytes(body_acc, piece)
+            continue
+        events: list[SseEvent] = parser.feed(piece)
+        for ev in events:
+            text: str = _apply_sse_event(ev.data, tool_accs)
+            if text != "":
+                content_acc = content_acc + text
+                on_delta(text)
+
+    if not stream.ok:
+        err3: str = stream.err
+        stream.close()
+        return _error_result(err3)
+    stream.close()
+
+    stream.response.body = body_acc
+    return _finish_stream(status, stream.response, parser, tool_accs, content_acc, on_delta)
+
+
+def _u8_zeros(n: int) -> list[u8]:
+    out: list[u8] = []
+    i: int = 0
+    while i < n:
+        out.append(u8(0))
+        i += 1
+    return out
+
+
+def _to_int_list(buf: list[u8], n: int) -> list[int]:
+    out: list[int] = []
+    i: int = 0
+    while i < n:
+        out.append(int(buf[i]))
+        i += 1
+    return out
+
+
+def _to_u8_list(data: list[int]) -> list[u8]:
+    out: list[u8] = []
+    for b in data:
+        out.append(u8(b))
+    return out
+
+
+def _send_https(target: Target, req: Request, timeout_ms: int, limits_cfg: ClientConfig, on_delta: Callable[[str], None]) -> ChatTurnResult:
+    """Send ``req`` over TLS: ``tigr_tls`` handles the handshake and record
+    layer, ``tigr_http.client.ClientSession`` the sans-IO HTTP/1.1 framing."""
+    tls_cfg: TlsClientConfig = TlsClientConfig(target.host)
+    tls_cfg.seed = random_bytes(48)
+    tls_cfg.now_ms = unix_millis()
+    conn: TlsConn = tls_dial(target.host + ":" + str(target.port), tls_cfg, timeout_ms)
+    if conn.err < 0:
+        return _error_result("tls connect failed: " + conn.error_text())
+
+    session: ClientSession = ClientSession(limits_cfg.make_limits())
+    out_bytes: list[int] = session.start(req)
+    if len(out_bytes) == 0:
+        conn.close()
+        return _error_result("invalid request")
+
+    wbuf: list[u8] = _to_u8_list(out_bytes)
+    if conn.write(wbuf, 0, len(wbuf)) < 0:
+        err: str = conn.error_text()
+        conn.close()
+        return _error_result("tls write failed: " + err)
+
+    status: int = 0
+    status_known: bool = False
+    parser: SseParser = SseParser()
+    content_acc: str = ""
+    tool_accs: list[_ToolCallAcc] = []
+    body_before: int = 0
+    rbuf: list[u8] = _u8_zeros(_TLS_CHUNK)
+    while not session.done() and not session.failed():
+        n: int = conn.read(rbuf, 0, _TLS_CHUNK)
+        if n < 0:
+            conn.close()
+            return _error_result("tls read failed: " + conn.error_text())
+        if n == 0:
+            session.feed_eof()
+        else:
+            session.feed(_to_int_list(rbuf, n))
+
+        if session.got_head and not status_known:
+            status_known = True
+            status = session.response.status
+
+        body_now: int = len(session.response.body)
+        if status_known and body_now > body_before:
+            piece: list[int] = session.response.body[body_before:body_now]
+            body_before = body_now
+            if status >= 200 and status < 300:
+                events: list[SseEvent] = parser.feed(piece)
+                for ev in events:
+                    text: str = _apply_sse_event(ev.data, tool_accs)
+                    if text != "":
+                        content_acc = content_acc + text
+                        on_delta(text)
+    conn.close()
+
+    if session.failed():
+        return _error_result("http stream failed: " + session.error)
+
+    return _finish_stream(status, session.response, parser, tool_accs, content_acc, on_delta)
+
+
+def send_chat_request(settings: ChatSettings, messages: list[Message], tools: list[ToolSpec], on_delta: Callable[[str], None]) -> ChatTurnResult:
+    """POST ``settings.base_url + "/chat/completions"`` and stream the
+    response, calling ``on_delta`` with each new piece of text (pass a no-op
+    function to ignore streaming). ``tools`` is sent only when
+    ``settings.tools_enabled`` is true. Never logs ``settings.api_key``."""
+    target: Target = split_url(settings.base_url + "/chat/completions")
+    if not target.ok:
+        return _error_result("invalid base_url")
+    if target.scheme != "http" and target.scheme != "https":
+        return _error_result("unsupported scheme (only http:// and https:// are supported)")
+
+    body_text: str = build_request_body(settings, messages, tools, True)
+    body: list[int] = utf8(body_text)
+    cfg: ClientConfig = ClientConfig()
+    req: Request = _build_chat_request(settings, target, body)
+
+    if target.scheme == "https":
+        return _send_https(target, req, cfg.timeout_ms, cfg, on_delta)
+    return _send_http(target, req, body, cfg, on_delta)
+
+
+class ChatClient:
+    """A client for one ``ChatSettings`` endpoint."""
+
+    settings: ChatSettings
+
+    def __init__(self, settings: ChatSettings) -> None:
+        self.settings = settings
+
+    def send(self, messages: list[Message], tools: list[ToolSpec], on_delta: Callable[[str], None]) -> ChatTurnResult:
+        """Send one ``chat/completions`` request."""
+        return send_chat_request(self.settings, messages, tools, on_delta)
