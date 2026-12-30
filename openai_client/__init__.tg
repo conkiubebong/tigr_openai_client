@@ -1,17 +1,22 @@
-"""Unofficial, OpenAI-API-compatible HTTP chat client for Tigr.
+"""Unofficial, OpenAI-API-compatible HTTP(S) chat client for Tigr.
 
 Talks to any server that implements the OpenAI ``/v1/chat/completions``
-endpoint (``POST base_url + "/chat/completions"``). Plain ``http://`` only:
-the underlying ``tigr_http`` client has no TLS, so an ``https://`` base_url
-will fail to connect (see README "HTTPS limitation").
+endpoint (``POST base_url + "/chat/completions"``). Both ``http://`` (plain
+``tigr_http``) and ``https://`` (``tigr_tls`` handshake + ``tigr_http``'s
+sans-IO ``ClientSession``) are supported.
 
     settings = ChatSettings()
-    settings.base_url = "http://127.0.0.1:8080/v1"
+    settings.base_url = "https://api.example.com/v1"
     settings.api_key = "sk-..."
     settings.model = "some-model"
     client = ChatClient(settings)
     result = client.send([Message("user", "Hello!", "", [])], [], print)
     print(result.content)
+    print(result.prompt_tokens, result.completion_tokens, result.total_tokens)
+
+``ChatTurnResult.prompt_tokens``/``completion_tokens``/``total_tokens`` come
+from the server's ``usage`` field (requested via ``stream_options.include_usage``
+on streamed requests); they stay 0 if the server does not report it.
 
 The real implementation lives in ``openai_client._internal``; this file only
 re-exports the public names.

@@ -13,11 +13,24 @@
     "tool calls",
     "http client"
   ],
-  "latest": "v0.1.0",
+  "latest": "v0.2.0",
   "versions": {
     "v0.1.0": {
       "url": "https://github.com/conkiubebong/tigr_openai_client/releases/download/v0.1.0/tigr_openai_client-v0.1.0.zip",
       "sha256": "34d5a2e01ecfdf2ac2b66c2d23c2eb82e57fccf416fa3a1e69ab975bc0a6e980",
+      "date": "2026-12-31",
+      "dependencies": {
+        "tigr_http": "v0.4.23",
+        "tigr_sse": "v0.1.1",
+        "tigr_json": "v0.4.5",
+        "tigr_tls": "v0.3.0",
+        "tigr_net": "v0.3.15",
+        "tigr_win32": "v0.2.2"
+      }
+    },
+    "v0.2.0": {
+      "url": "https://github.com/conkiubebong/tigr_openai_client/releases/download/v0.2.0/tigr_openai_client-v0.2.0.zip",
+      "sha256": "8d5290ba6be31fd034d332e1df498afd3797c3989edf76fc0835cc6e0b26b33c",
       "date": "2026-12-31",
       "dependencies": {
         "tigr_http": "v0.4.23",

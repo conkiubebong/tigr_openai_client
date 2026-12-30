@@ -85,16 +85,57 @@ class ChatSettings:
 
 
 class ChatTurnResult:
-    """What ``ChatClient.send`` returns."""
+    """What ``ChatClient.send`` returns. ``prompt_tokens``/``completion_tokens``/
+    ``total_tokens`` come from the API's ``usage`` field for this one turn; all
+    three stay 0 when the server did not report usage (not every OpenAI-compatible
+    server does, even when asked via ``stream_options.include_usage``)."""
 
     content: str
     tool_calls: list[ToolCall]
     error: str
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
 
     def __init__(self) -> None:
         self.content = ""
         self.tool_calls = []
         self.error = ""
+        self.prompt_tokens = 0
+        self.completion_tokens = 0
+        self.total_tokens = 0
+
+
+class _UsageAcc:
+    """Accumulates the ``usage`` object across a streamed response (OpenAI puts
+    it on its own final chunk, after the last ``choices`` delta)."""
+
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+
+    def __init__(self) -> None:
+        self.prompt_tokens = 0
+        self.completion_tokens = 0
+        self.total_tokens = 0
+
+
+def _apply_usage(root: SjVal, usage: _UsageAcc) -> None:
+    if not sj_has(root, "usage"):
+        return
+    u: SjVal = sj_get(root, "usage")
+    if sj_has(u, "prompt_tokens"):
+        v: SjVal = sj_get(u, "prompt_tokens")
+        if v.kind == SJ_INT:
+            usage.prompt_tokens = int(v.num)
+    if sj_has(u, "completion_tokens"):
+        v2: SjVal = sj_get(u, "completion_tokens")
+        if v2.kind == SJ_INT:
+            usage.completion_tokens = int(v2.num)
+    if sj_has(u, "total_tokens"):
+        v3: SjVal = sj_get(u, "total_tokens")
+        if v3.kind == SJ_INT:
+            usage.total_tokens = int(v3.num)
 
 
 class _ToolCallAcc:
@@ -176,6 +217,10 @@ def build_request_body(settings: ChatSettings, messages: list[Message], tools: l
             sj_push(tarr, _tool_spec_to_json(t))
         sj_set(root, "tools", tarr)
     sj_set(root, "stream", sj_bool(stream))
+    if stream:
+        opts: SjVal = sj_struct()
+        sj_set(opts, "include_usage", sj_bool(True))
+        sj_set(root, "stream_options", opts)
     return sj_dumps(root)
 
 
@@ -195,6 +240,11 @@ def parse_chat_response(json_text: str) -> ChatTurnResult:
         else:
             result.error = "api error"
         return result
+    usage0: _UsageAcc = _UsageAcc()
+    _apply_usage(r.val, usage0)
+    result.prompt_tokens = usage0.prompt_tokens
+    result.completion_tokens = usage0.completion_tokens
+    result.total_tokens = usage0.total_tokens
     choices: SjVal = sj_get(r.val, "choices")
     if choices.kind != SJ_ARR or len(choices.items) == 0:
         result.error = "no choices in response"
@@ -215,14 +265,16 @@ def parse_chat_response(json_text: str) -> ChatTurnResult:
     return result
 
 
-def _apply_sse_event(data: str, tool_accs: list[_ToolCallAcc]) -> str:
+def _apply_sse_event(data: str, tool_accs: list[_ToolCallAcc], usage: _UsageAcc) -> str:
     """Merge one SSE ``data:`` payload (one streamed chunk) into ``tool_accs``
-    and return the text delta to hand to ``on_delta`` (empty when none)."""
+    and ``usage``, and return the text delta to hand to ``on_delta`` (empty when
+    none). The final usage-only chunk OpenAI sends has an empty ``choices``."""
     if data == "" or data == "[DONE]":
         return ""
     r = sj_parse(data)
     if not r.ok:
         return ""
+    _apply_usage(r.val, usage)
     choices: SjVal = sj_get(r.val, "choices")
     if choices.kind != SJ_ARR or len(choices.items) == 0:
         return ""
@@ -279,12 +331,12 @@ def _build_chat_request(settings: ChatSettings, target: Target, body: list[int])
     return req
 
 
-def _finish_stream(status: int, response: Response, parser: SseParser, tool_accs: list[_ToolCallAcc], content_acc: str, on_delta: Callable[[str], None]) -> ChatTurnResult:
+def _finish_stream(status: int, response: Response, parser: SseParser, tool_accs: list[_ToolCallAcc], content_acc: str, usage: _UsageAcc, on_delta: Callable[[str], None]) -> ChatTurnResult:
     if status < 200 or status >= 300:
         return _error_result("http " + str(status) + ": " + response.body_text())
     tail: list[SseEvent] = parser.finish()
     for ev in tail:
-        text: str = _apply_sse_event(ev.data, tool_accs)
+        text: str = _apply_sse_event(ev.data, tool_accs, usage)
         if text != "":
             content_acc = content_acc + text
             on_delta(text)
@@ -292,6 +344,9 @@ def _finish_stream(status: int, response: Response, parser: SseParser, tool_accs
     result.content = content_acc
     for acc in tool_accs:
         result.tool_calls.append(ToolCall(acc.id, acc.name, acc.arguments))
+    result.prompt_tokens = usage.prompt_tokens
+    result.completion_tokens = usage.completion_tokens
+    result.total_tokens = usage.total_tokens
     return result
 
 
@@ -315,6 +370,7 @@ def _send_http(target: Target, req: Request, body: list[int], cfg: ClientConfig,
     parser: SseParser = SseParser()
     content_acc: str = ""
     tool_accs: list[_ToolCallAcc] = []
+    usage: _UsageAcc = _UsageAcc()
     body_acc: list[int] = []
     while stream.ok and not stream.done:
         piece: list[int] = stream.read_data()
@@ -325,7 +381,7 @@ def _send_http(target: Target, req: Request, body: list[int], cfg: ClientConfig,
             continue
         events: list[SseEvent] = parser.feed(piece)
         for ev in events:
-            text: str = _apply_sse_event(ev.data, tool_accs)
+            text: str = _apply_sse_event(ev.data, tool_accs, usage)
             if text != "":
                 content_acc = content_acc + text
                 on_delta(text)
@@ -337,7 +393,7 @@ def _send_http(target: Target, req: Request, body: list[int], cfg: ClientConfig,
     stream.close()
 
     stream.response.body = body_acc
-    return _finish_stream(status, stream.response, parser, tool_accs, content_acc, on_delta)
+    return _finish_stream(status, stream.response, parser, tool_accs, content_acc, usage, on_delta)
 
 
 def _u8_zeros(n: int) -> list[u8]:
@@ -392,6 +448,7 @@ def _send_https(target: Target, req: Request, timeout_ms: int, limits_cfg: Clien
     parser: SseParser = SseParser()
     content_acc: str = ""
     tool_accs: list[_ToolCallAcc] = []
+    usage: _UsageAcc = _UsageAcc()
     body_before: int = 0
     rbuf: list[u8] = _u8_zeros(_TLS_CHUNK)
     while not session.done() and not session.failed():
@@ -415,7 +472,7 @@ def _send_https(target: Target, req: Request, timeout_ms: int, limits_cfg: Clien
             if status >= 200 and status < 300:
                 events: list[SseEvent] = parser.feed(piece)
                 for ev in events:
-                    text: str = _apply_sse_event(ev.data, tool_accs)
+                    text: str = _apply_sse_event(ev.data, tool_accs, usage)
                     if text != "":
                         content_acc = content_acc + text
                         on_delta(text)
@@ -424,7 +481,7 @@ def _send_https(target: Target, req: Request, timeout_ms: int, limits_cfg: Clien
     if session.failed():
         return _error_result("http stream failed: " + session.error)
 
-    return _finish_stream(status, session.response, parser, tool_accs, content_acc, on_delta)
+    return _finish_stream(status, session.response, parser, tool_accs, content_acc, usage, on_delta)
 
 
 def send_chat_request(settings: ChatSettings, messages: list[Message], tools: list[ToolSpec], on_delta: Callable[[str], None]) -> ChatTurnResult:

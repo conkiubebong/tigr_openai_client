@@ -26,6 +26,7 @@ def main() -> None:
     elif result.content != "":
         print("PASS live_api_call")
         print("content: " + result.content)
+        print("usage: prompt=" + str(result.prompt_tokens) + " completion=" + str(result.completion_tokens) + " total=" + str(result.total_tokens))
     else:
         print("FAIL live_api_call: empty content and no error")
         assert False, "live_api_call: empty content and no error"
