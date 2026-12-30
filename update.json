@@ -17,7 +17,7 @@
   "versions": {
     "v0.1.0": {
       "url": "https://github.com/conkiubebong/tigr_openai_client/releases/download/v0.1.0/tigr_openai_client-v0.1.0.zip",
-      "sha256": "ede896b3ef50dc641467258200b574ec653f2441debe3977fa1cbed9cfdc600f",
+      "sha256": "392a2d7832e01c6f7312c0fbb19637d61cb2edf3b19644148cf0a6a103f74e63",
       "date": "2026-12-31",
       "dependencies": {
         "tigr_http": "v0.4.23",
